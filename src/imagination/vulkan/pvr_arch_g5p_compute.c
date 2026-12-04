@@ -568,12 +568,21 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          }
          memcpy(out,d,4*2);
          break;
-      case G9P_A9_UP_SIZE:
+      case G9P_A9_UP_SIZE: {
+         /* a null descriptor (nullDescriptor: all zeroes) has size 0; the image bounds checks rely on it */
+         bool null_desc=true;
+         for(unsigned w=0;w<8;w++)
+            null_desc&=!d[w];
+         if(null_desc) {
+            memset(out,0,4*4);
+            break;
+         }
          if(!pvr_g5p_image_size(&cmd_buffer->device->pdevice->dev_info,d,u->level,out)) {
             mesa_logw("G5P refuses: compute set %u binding %u: an image size without A9 texture state",u->set,u->binding);
             return vk_errorf(cmd_buffer,VK_ERROR_OUT_OF_HOST_MEMORY,"G5P compute: an image size without A9 texture state");
          }
          break;
+      }
       default:
          return vk_error(cmd_buffer,VK_ERROR_UNKNOWN);
       }
