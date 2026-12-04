@@ -294,6 +294,65 @@ a9_lower_image_atomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * A storage image access outside the bound view is dropped: the A9 image access has no bounds check of its own,
+ * and a null descriptor (nullDescriptor) is all zeroes, so its stores landed near address 0 and faulted the GPU
+ * MMU (robustness2 null_descriptor compute cases: PBE writes at 0xfc80, 0x3ffe40, a lost device). The bound
+ * view's size is imageSize() (a9_image_size(), 0 for a null descriptor). A store goes in an if alone (the
+ * passes after this one add plain ALU there, no select / move pair under masked-off lanes, emit_select()'s
+ * hazard); a load stays branchless: an access outside reads texel 0 (address 0 + 0 for a null descriptor, which
+ * reads without a fault) and returns 0, as nullDescriptor requires. Cube arrays are checked too: no A9 view
+ * has one, but a null descriptor may stand in for one. Arrays of images are left as they were.
+ */
+static bool
+a9_guard_image_access(nir_builder *b, nir_intrinsic_instr *in, UNUSED void *data)
+{
+   if (in->intrinsic != nir_intrinsic_image_deref_store && in->intrinsic != nir_intrinsic_image_deref_load)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+   if (!deref || deref->deref_type != nir_deref_type_var)
+      return false;
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   const bool array = nir_intrinsic_image_array(in);
+   unsigned size_comps;
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D: size_comps = array ? 2 : 1; break;
+   case GLSL_SAMPLER_DIM_2D: case GLSL_SAMPLER_DIM_MS: size_comps = array ? 3 : 2; break;
+   case GLSL_SAMPLER_DIM_3D: size_comps = 3; break;
+   case GLSL_SAMPLER_DIM_CUBE: size_comps = array ? 3 : 2; break;
+   default:
+      return false;
+   }
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *size = nir_image_deref_size(b, size_comps, 32, &deref->def, nir_imm_int(b, 0), .image_dim = dim,
+                                        .image_array = array);
+   nir_def *c = in->src[1].ssa;
+   nir_def *in_bounds = nir_imm_true(b);
+   for (unsigned i = 0; i < MIN2(size_comps, 2); i++)
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, nir_channel(b, c, i), nir_channel(b, size, i)));
+   if (dim == GLSL_SAMPLER_DIM_CUBE) {
+      /* the face, or 6 * cube + face against six faces per cube */
+      nir_def *faces = array ? nir_imul_imm(b, nir_channel(b, size, 2), 6) : nir_imm_int(b, 6);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, nir_channel(b, c, 2), faces));
+   } else if (size_comps == 3) {
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, nir_channel(b, c, 2), nir_channel(b, size, 2)));
+   }
+
+   if (in->intrinsic == nir_intrinsic_image_deref_load) {
+      nir_src_rewrite(&in->src[1], nir_bcsel(b, in_bounds, c, nir_imm_zero(b, c->num_components, c->bit_size)));
+      b->cursor = nir_after_instr(&in->instr);
+      nir_def *r = nir_bcsel(b, in_bounds, &in->def, nir_imm_zero(b, in->def.num_components, in->def.bit_size));
+      nir_def_rewrite_uses_after(&in->def, r);
+      return true;
+   }
+   /* the if goes in while the store still marks the split point, then the store moves into it */
+   nir_if *nif = nir_push_if(b, in_bounds);
+   nir_instr_remove(&in->instr);
+   nir_builder_instr_insert(b, &in->instr);
+   nir_pop_if(b, nif);
+   return true;
+}
+
 bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
 {
    nir->options = &nir_options_a9;
@@ -306,6 +365,8 @@ bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_c
    lower_front(nir);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_lower_subgroups_size1,
             nir_metadata_control_flow, NULL);
+   if (!getenv("G5P_NO_IMAGE_GUARD"))
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_guard_image_access, nir_metadata_none, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_pack_image_store,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_lower_image_atomic, nir_metadata_none, NULL);
